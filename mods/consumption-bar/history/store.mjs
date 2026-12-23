@@ -8,6 +8,7 @@ import { DatabaseSync } from 'node:sqlite'
 const FORMAT = 1
 const IDLE_MS = 30 * 60_000 // a longer gap between two entries is not agent time
 const SAME_RESET_MS = 10 * 60_000 // two readings of one reset time differ by less than this
+const LONG_PROMPT = 100_000 // tokens: above this, some models charge the whole reply at a higher rate
 const CLOCK_SLACK_MS = 60_000 // a sample dated later than this was saved while the clock was wrong
 const LIMIT_NAME = /^[^\p{Cc}<>]{1,200}$/u
 const ISO = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)$/ // as in scanner.mjs
@@ -303,6 +304,8 @@ export function saveLimits(samples) {
   }
 }
 
+const PROMPT = 'input + coalesce(cacheRead, 0) + coalesce(cacheWrite5m, 0) + coalesce(cacheWrite1h, 0)'
+
 // A session's project is its main transcript's: a subagent may have started in another folder.
 const WHO = `WITH
   spans AS (
@@ -310,7 +313,7 @@ const WHO = `WITH
     FROM activity GROUP BY transcript
   ),
   peaks AS (
-    SELECT transcript, max(input + coalesce(cacheRead, 0) + coalesce(cacheWrite5m, 0) + coalesce(cacheWrite1h, 0)) AS peakContext
+    SELECT transcript, max(${PROMPT}) AS peakContext
     FROM replies GROUP BY transcript
   ),
   who AS (
@@ -318,18 +321,20 @@ const WHO = `WITH
     FROM transcripts t LEFT JOIN transcripts main ON main.sessionId = t.sessionId AND main.agentId = ''
   )`
 const HOUR = 'time - time % 3600000 AS hour'
+const LONG = `${PROMPT} > ${LONG_PROMPT} AS longPrompt`
 const SUMS = `count(*) AS replies, ${TOKENS.map(c => `coalesce(sum(${c}), 0) AS ${c}`)}`
 const LABELLED = LABELS.map(kind => `SELECT *, '${kind}' AS kind, ${kind} AS label FROM replies WHERE ${kind} IS NOT NULL`).join(' UNION ALL ')
 const DENIALS = Object.entries(DENIED).map(([name, kind]) => `count(*) FILTER (WHERE denial = '${kind}') AS ${name}`)
 
 const READ = {
-  usage: `${WHO} SELECT ${HOUR}, sessionId, agentId, agentType, project, model, speed, ${SUMS}
+  usage: `${WHO} SELECT ${HOUR}, sessionId, agentId, agentType, project, model, speed, ${LONG}, ${SUMS}, max(${PROMPT}) AS peakContext
     FROM replies JOIN who ON whoId = transcript
-    GROUP BY hour, transcript, model, speed ORDER BY hour, sessionId, agentId, model, speed`,
+    GROUP BY hour, transcript, model, speed, longPrompt ORDER BY hour, sessionId, agentId, model, speed, longPrompt`,
   // One reply can carry several labels, so totals of different kinds overlap.
-  labels: `${WHO} SELECT ${HOUR}, sessionId, agentId, agentType, project, model, speed, kind, label, ${SUMS}
+  labels: `${WHO} SELECT ${HOUR}, sessionId, agentId, agentType, project, model, speed, ${LONG}, kind, label, ${SUMS}
     FROM (${LABELLED}) JOIN who ON whoId = transcript
-    GROUP BY hour, transcript, model, speed, kind, label ORDER BY hour, sessionId, agentId, model, speed, kind, label`,
+    GROUP BY hour, transcript, model, speed, longPrompt, kind, label
+    ORDER BY hour, sessionId, agentId, model, speed, longPrompt, kind, label`,
   tools: `${WHO} SELECT ${HOUR}, sessionId, agentId, agentType, project, name AS tool,
       count(*) AS calls, coalesce(sum(error), 0) AS errors, ${DENIALS}, coalesce(sum(elapsedMs), 0) AS elapsedMs
     FROM tool_calls JOIN who ON whoId = transcript

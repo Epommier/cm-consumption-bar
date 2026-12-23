@@ -25,4 +25,4 @@ jobs:
       - run: claude plugin validate .
       - run: claude plugin validate mods/consumption-bar
       - run: CLAUDE_CONFIG_DIR=$(mktemp -d) claude plugin test mods/consumption-bar
-      - run: node --test mods/consumption-bar/history/history.test.mjs
+      - run: node --test mods/consumption-bar/board/board.test.mjs mods/consumption-bar/history/history.test.mjs

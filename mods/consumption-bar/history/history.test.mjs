@@ -220,9 +220,9 @@ test('readHistory returns every field of the contract', t => {
 
   const main = { sessionId: 's1', agentId: '', agentType: null, project: '/work/alpha' }
   const scout = { ...main, agentId: 'a1', agentType: 'scout' }
-  const m1 = { hour: T0, ...main, model: 'claude-opus-5-5', speed: 'fast', replies: 1, input: 1, output: 2, cacheRead: 3, cacheWrite5m: 4, cacheWrite1h: 5, webSearches: 6 }
+  const m1 = { hour: T0, ...main, model: 'claude-opus-5-5', speed: 'fast', longPrompt: 0, replies: 1, input: 1, output: 2, cacheRead: 3, cacheWrite5m: 4, cacheWrite1h: 5, webSearches: 6 }
   assert.equal(history.usage.length, 5)
-  assert.deepEqual(history.usage[0], m1)
+  assert.deepEqual(history.usage[0], { ...m1, peakContext: 13 })
   assert.deepEqual(history.usage.at(-1).hour, T0 + HOUR)
   assert.deepEqual(history.labels.map(l => [l.kind, l.label]), [
     ['agent', 'scout'], ['mcpServer', 'github'], ['mcpTool', 'search_code'], ['plugin', 'conclave'], ['skill', 'writing'],
@@ -255,6 +255,40 @@ test('readHistory returns every field of the contract', t => {
   assert.deepEqual(history.compactions, [{ ...main, time: T0 + 80_000, trigger: 'manual', tokensBefore: 900, tokensAfter: 90 }])
   assert.deepEqual(history.limits, [{ name: 'five_hour', time: T0, percentage: 42.5, resetTime: T0 + HOUR }])
   assert.deepEqual(history.unreadable, [{ lines: 0, files: 0 }])
+})
+
+test('replies to a prompt over 100,000 tokens are kept apart', t => {
+  const box = setup(t)
+  const label = { attributionSkill: 'writing' }
+  const cached = (read, write5m, write1h) => ({
+    cache_read_input_tokens: read, cache_creation: { ephemeral_5m_input_tokens: write5m, ephemeral_1h_input_tokens: write1h },
+  })
+  box.write('p/s1.jsonl', [
+    reply('m-1', 0, usage(10_000, 1, cached(20_000, 30_000, 40_000)), label),
+    reply('m-2', 1, usage(10_001, 2, cached(20_000, 30_000, 40_000)), label),
+    reply('m-3', 2, usage(100_000, 4, { cache_read_input_tokens: undefined, cache_creation: undefined }), label),
+  ])
+  box.scan()
+  const { usage: rows, labels } = box.read()
+  for (const found of [rows, labels]) {
+    assert.deepEqual(found.map(r => [r.longPrompt, r.replies, r.input, r.output, r.cacheRead, r.cacheWrite5m, r.cacheWrite1h]), [
+      [0, 2, 110_000, 5, 20_000, 30_000, 40_000], [1, 1, 10_001, 2, 20_000, 30_000, 40_000],
+    ])
+  }
+})
+
+test('the largest prompt of an hour is one reply\'s, per transcript', t => {
+  const box = setup(t)
+  const prompt = (input, read, write5m, write1h) => usage(input, 9_000, {
+    cache_read_input_tokens: read, cache_creation: { ephemeral_5m_input_tokens: write5m, ephemeral_1h_input_tokens: write1h },
+  })
+  box.write('p/s1.jsonl', [
+    reply('m-1', 0, prompt(500, 1, 1, 1)), reply('m-2', 60, prompt(1, 200, 300, 400)), reply('m-3', 120, prompt(2, 600, 0, 0)),
+    reply('m-4', 3600, usage(7, 1, { cache_read_input_tokens: undefined, cache_creation: undefined })),
+  ])
+  box.write('p/s1/subagents/agent-a1.jsonl', [reply('m-5', 30, prompt(5_000, 0, 0, 0))])
+  box.scan()
+  assert.deepEqual(box.read().usage.map(r => [r.hour - T0, r.agentId, r.replies, r.peakContext]), [[0, '', 3, 901], [0, 'a1', 1, 5000], [HOUR, '', 1, 7]])
 })
 
 test('a project is where the session started, for its subagents and after losing its first lines', t => {

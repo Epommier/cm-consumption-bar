@@ -727,4 +727,72 @@ describe('consumption-bar', () => {
       await ui.unmount()
     })
   }
+
+  const NO_NODE = 'Node could not be started, or took more than 10 minutes. The board needs Node 22.13 or newer.'
+  const board = ($: any) => $.command.run({ command: 'consumption-board', args: '' })
+
+  test('board: the command is registered, and can run during a turn', async ($, on) => {
+    const specs: any[] = []
+    engine(on, { rateLimits: [] })
+    on('command.register', (_$: any, e: any) => (specs.push(e), { value: { command: e.name } }))
+    await start($)
+    await settle()
+    expect(specs.length).toBe(1)
+    expect(specs[0].name).toBe('consumption-board')
+    expect(specs[0].immediate).toBe(true)
+    expect(specs[0].description.length > 0).toBe(true)
+  })
+
+  const refusals: [string, () => any][] = [
+    ['throws', () => { throw new Error('taken') }],
+    ['rejects', () => Promise.reject(new Error('taken'))],
+    ['never ends', never],
+  ]
+  for (const [what, answer] of refusals) {
+    test(`board: the card is the same when registering ${what}`, async ($, on) => {
+      const { calls, stubs } = programs()
+      engine(on, { rateLimits: WINDOWS, cost: { usd: 1 } }, {}, {}, stubs)
+      let asked = 0
+      on('command.register', () => (asked++, answer()))
+      await start($)
+      await settle()
+      expect(asked).toBe(1)
+      expect(calls.length).toBe(1) // the scan still runs
+      const ui = await $.ui.mount(band() as any)
+      const t = await texts(ui)
+      expect(t).toContain('$1.00')
+      expect(t).toContain('  42% ')
+      expect(t).toContain('engine band')
+      await ui.unmount()
+    })
+  }
+
+  test('board: the command runs one program and shows what it printed, nothing else', async ($, on) => {
+    const { calls, stubs } = programs(() => ({ value: { exitCode: 0, stdout: 'First line.\nSecond line: /a/board.html\n', stderr: 'ExperimentalWarning' } }))
+    engine(on, { rateLimits: [] }, {}, {}, stubs)
+    const { text } = await board($)
+    expect(text).toBe('First line.\nSecond line: /a/board.html')
+    expect(calls.length).toBe(1)
+    const root = calls[0].init.cwd
+    expect(root.endsWith('consumption-bar')).toBe(true)
+    expect(calls[0]).toEqual({ argv: ['node', `${root}/board/board.mjs`], init: { cwd: root, env: { NODE_OPTIONS: '' }, timeoutMs: 600_000 } })
+  })
+
+  test('board: what the program says is shown when it fails too', async ($, on) => {
+    const { stubs } = programs(() => ({ value: { exitCode: 1, stdout: 'There is nothing to show yet.\n', stderr: '' } }))
+    engine(on, { rateLimits: [] }, {}, {}, stubs)
+    expect((await board($)).text).toBe('There is nothing to show yet.')
+  })
+
+  const silences: [string, () => unknown][] = [
+    ['can\'t start or runs out of time', () => Promise.reject(new Error('spawn node ENOENT'))],
+    ['stops without a word', () => ({ value: { exitCode: 1, stdout: '', stderr: 'SyntaxError' } })],
+  ]
+  for (const [what, answer] of silences) {
+    test(`board: the command says so when Node ${what}`, async ($, on) => {
+      const { stubs } = programs(answer)
+      engine(on, { rateLimits: [] }, {}, {}, stubs)
+      expect((await board($)).text).toBe(NO_NODE)
+    })
+  }
 })

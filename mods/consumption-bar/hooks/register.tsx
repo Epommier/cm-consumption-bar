@@ -25,6 +25,7 @@ const SAME_WINDOW_MS = 10 * 60_000 // two readings of one window's reset differ 
 const USAGE_URL = 'https://api.anthropic.com/api/oauth/usage' // per-model limits (e.g. Fable), not in rateLimits
 const LIMITS_EVERY_MS = 60_000
 const SCAN_TIMEOUT_MS = 10 * 60_000 // the engine's maximum; a scan cut short continues at the next start
+const NO_NODE = 'Node could not be started, or took more than 10 minutes. The board needs Node 22.13 or newer.'
 const SAMPLES_TIMEOUT_MS = 2 * 60_000 // limits.mjs can wait 30 s for the file's lock more than once
 
 // Held by the host, so the card survives a hot reload of this file.
@@ -47,7 +48,12 @@ export const register: Register = on => {
     if (usage) await take($, usage.rateLimits, usage.cost?.usd).catch(() => {})
     await refreshModel($).catch(() => {})
     void refreshModelLimits($) // never awaited: a slow network must not hold the hook
-    void runHistory($, 'scan.mjs', SCAN_TIMEOUT_MS)
+    void runProgram($, 'history/scan.mjs', SCAN_TIMEOUT_MS)
+    void $.command.register({
+      name: 'consumption-board',
+      description: 'Open a page with your threads, agent time, estimated cost and tokens over all sessions',
+      immediate: true,
+    }).catch(() => {}) // the card works without it
     if (usage) {
       storeKey = `s:${usage.startedAt}`
       await restore($, storeKey).catch(() => {})
@@ -89,6 +95,11 @@ export const register: Register = on => {
       void persist($).catch(() => {})
     }
     return r
+  })
+
+  on('command.run', { command: 'consumption-board' }, async $ => {
+    const r = await runProgram($, 'board/board.mjs', SCAN_TIMEOUT_MS)
+    return { text: r?.stdout.trim() || NO_NODE, isTextDisplayOnly: true } // versions without this field ignore it
   })
 
   on('tool.call', async ($, e, next) => {
@@ -258,7 +269,7 @@ async function refreshModelLimits($: EngineInterface) {
     const modelLimits = scoped.map(l => ({ name: l.name, percentUsed: Math.min(100, Math.max(0, l.percent)) }))
     await update($, snapshot, s => ({ ...s, modelLimits }))
     const samples = scoped.map(l => ({ name: `model:${l.name}`, percentUsed: l.percent, resetsAt: l.resetsAt }))
-    if (samples.length > 0) void runHistory($, 'limits.mjs', SAMPLES_TIMEOUT_MS, JSON.stringify(samples))
+    if (samples.length > 0) void runProgram($, 'history/limits.mjs', SAMPLES_TIMEOUT_MS, JSON.stringify(samples))
   } catch {}
 }
 
@@ -270,18 +281,18 @@ async function sendWindows($: EngineInterface, rateLimits: readonly Window[]) {
   const windows = JSON.stringify(samples)
   if (samples.length === 0 || windows === lastWindows) return
   lastWindows = windows
-  if (!(await runHistory($, 'limits.mjs', SAMPLES_TIMEOUT_MS, windows))) lastWindows = undefined
+  const r = await runProgram($, 'history/limits.mjs', SAMPLES_TIMEOUT_MS, windows)
+  if (r?.exitCode !== 0) lastWindows = undefined
 }
 
-// Runs a program of the usage history; false when it failed, whatever the reason. Never awaited by a hook.
+// Runs a program of this plugin; null when it could not start or ran out of time. Only the board command waits for it.
 // The working directory and the empty NODE_OPTIONS keep the user's project from changing what runs.
-async function runHistory($: EngineInterface, program: string, timeoutMs: number, stdin?: string) {
+async function runProgram($: EngineInterface, program: string, timeoutMs: number, stdin?: string) {
   try {
     const root = $.plugin.root
-    const r = await $.process.run(['node', `${root}/history/${program}`], { cwd: root, env: { NODE_OPTIONS: '' }, timeoutMs, stdin })
-    return r.exitCode === 0
+    return await $.process.run(['node', `${root}/${program}`], { cwd: root, env: { NODE_OPTIONS: '' }, timeoutMs, stdin })
   } catch {
-    return false
+    return null
   }
 }
 
