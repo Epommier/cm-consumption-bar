@@ -7,6 +7,10 @@ import { DatabaseSync } from 'node:sqlite'
 
 const FORMAT = 1
 const IDLE_MS = 30 * 60_000 // a longer gap between two entries is not agent time
+const SAME_RESET_MS = 10 * 60_000 // two readings of one reset time differ by less than this
+const CLOCK_SLACK_MS = 60_000 // a sample dated later than this was saved while the clock was wrong
+const LIMIT_NAME = /^[^\p{Cc}<>]{1,200}$/u
+const ISO = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)$/ // as in scanner.mjs
 
 const SCHEMA = `
   CREATE TABLE files (
@@ -262,6 +266,40 @@ export function openStore() {
     close() {
       db.close()
     },
+  }
+}
+
+const isUsable = sample => typeof sample?.name === 'string' && LIMIT_NAME.test(sample.name)
+  && Number.isFinite(sample.percentUsed) && sample.percentUsed >= 0 && sample.percentUsed <= 1000
+
+function resetTimeOf(value) {
+  const ms = typeof value === 'string' && ISO.test(value) ? Date.parse(value) : NaN
+  return ms >= Date.UTC(2020, 0, 1) && ms <= Date.now() + 365 * 86400_000 ? ms : null
+}
+
+// Saves each plan limit that changed since its last sample, whichever session saved that one.
+export function saveLimits(samples) {
+  const usable = samples.filter(isUsable)
+  const db = openDatabase()
+  try {
+    const last = db.prepare('SELECT * FROM limit_samples WHERE name = :name AND time <= :latest ORDER BY time DESC LIMIT 1')
+    const add = db.prepare(insert('limit_samples', 'name', 'time', 'percentage', 'resetTime'))
+    transaction(db, 'BEGIN IMMEDIATE', () => {
+      const now = Date.now()
+      const seen = new Set()
+      for (const { name, percentUsed: percentage, resetsAt } of usable) {
+        if (seen.has(name)) continue
+        seen.add(name)
+        const resetTime = resetTimeOf(resetsAt)
+        const saved = last.get({ name, latest: now + CLOCK_SLACK_MS })
+        const isSameReset = saved?.resetTime === resetTime
+          || (saved?.resetTime != null && resetTime !== null && Math.abs(resetTime - saved.resetTime) <= SAME_RESET_MS)
+        if (saved?.percentage === percentage && isSameReset) continue
+        add.run({ name, time: Math.max(now, (saved?.time ?? 0) + 1), percentage, resetTime })
+      }
+    })
+  } finally {
+    db.close()
   }
 }
 

@@ -12,6 +12,7 @@ import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
 const SCAN = fileURLToPath(new URL('scan.mjs', import.meta.url))
+const LIMITS = fileURLToPath(new URL('limits.mjs', import.meta.url))
 const STORE = new URL('store.mjs', import.meta.url).href
 const READ = `import { readHistory } from ${JSON.stringify(STORE)}; console.log(JSON.stringify(readHistory()))`
 const WINDOWS = process.platform === 'win32'
@@ -313,8 +314,9 @@ test('deleted and shortened transcripts take nothing away, and later lines still
   assert.deepEqual(after, { ...was, replies: was.replies + 1, input: was.input + 5, output: was.output + 1 })
 })
 
-const start = box => new Promise(done => {
-  const child = spawn(process.execPath, [SCAN], { env: box.env })
+const start = (box, program = SCAN, input = '') => new Promise(done => {
+  const child = spawn(process.execPath, [program], { env: box.env })
+  child.stdin.end(input)
   let stderr = ''
   child.stderr.on('data', data => { stderr += data })
   child.on('close', status => done({ status, stderr }))
@@ -677,4 +679,153 @@ test('a Node without SQLite gets one clear line', t => {
   assert.equal(run.status, 1)
   assert.equal(run.stderr, 'The usage history needs Node 22.13 or newer.\n')
   assert.ok(!existsSync(box.dir))
+})
+
+const sample = (name, percentUsed, resetsAt) => ({ name, percentUsed, resetsAt })
+const inMs = ms => new Date(Date.now() + ms).toISOString()
+const YEAR = 365 * 24 * HOUR
+
+// Hands `input` to the program that saves plan limits, which must never print anything of its own.
+function saveLimits(box, input, status = 0, env = {}) {
+  const run = spawnSync(process.execPath, [LIMITS], {
+    cwd: box.root, env: { ...box.env, ...env }, encoding: 'utf8', input: typeof input === 'string' ? input : JSON.stringify(input),
+  })
+  assert.equal(run.status, status, run.stderr)
+  assert.equal(run.stdout, '')
+  assert.equal(run.stderr.replace(/^\(node:\d+\) ExperimentalWarning: SQLite.*\n\(Use `node --trace-warnings.*\n/, ''), '') // Node 22's own
+}
+const savedLimits = box => box.read().limits.map(l => [l.name, l.percentage, l.resetTime])
+const addSample = (box, name, time, percentage) => box.sql(db => db.prepare('INSERT INTO limit_samples VALUES (?, ?, ?, NULL)').run(name, time, percentage))
+
+test('a plan limit is saved when its percentage or reset time changed, and only then', t => {
+  const box = setup(t)
+  const reset = Math.floor(Date.now() / 1000) * 1000 + HOUR
+  const iso = ms => new Date(ms).toISOString()
+  const expected = []
+  const saves = (percentUsed, resetsAt, resetTime) => {
+    saveLimits(box, [sample('five_hour', percentUsed, resetsAt)])
+    expected.push(['five_hour', percentUsed, resetTime])
+    assert.deepEqual(savedLimits(box), expected)
+  }
+  const savesNothing = (percentUsed, resetsAt) => {
+    const before = readFileSync(box.db)
+    saveLimits(box, [sample('five_hour', percentUsed, resetsAt)])
+    assert.ok(readFileSync(box.db).equals(before))
+  }
+  const started = Date.now()
+  saves(42.5, iso(reset), reset)
+  const [{ time }] = box.read().limits
+  assert.ok(time >= started && time <= Date.now())
+  savesNothing(42.5, iso(reset))
+  saves(43, iso(reset), reset)
+  savesNothing(43, iso(reset + 5000))
+  savesNothing(43, iso(reset - 10 * 60_000))
+  saves(43, iso(reset + 10 * 60_000 + 1000), reset + 10 * 60_000 + 1000)
+  saves(43, iso(reset + HOUR), reset + HOUR)
+  saves(43, iso(reset), reset) // back by an hour
+  saves(43, undefined, null)
+  savesNothing(43, null)
+  saves(43, iso(reset).replace('.000Z', '.123456+00:00'), reset + 123) // as the usage endpoint writes it
+})
+
+test('an unusable reset time is saved as empty', t => {
+  const box = setup(t)
+  const values = ['', 'tomorrow', '2026-10-03', 'Oct 3, 2026 12:00', '2026-99-99T00:00:00Z', '2019-12-31T23:59:59Z', inMs(YEAR + HOUR), Date.now(), {}, [inMs(HOUR)]]
+  saveLimits(box, [...values.map((value, i) => sample(`l${i}`, 1, value)), sample('lz', 1, inMs(YEAR - HOUR))])
+  const saved = box.read().limits
+  assert.deepEqual(saved.map(l => l.resetTime === null), [...values.map(() => true), false])
+})
+
+test('limits saved by several programs at once are all kept', async t => {
+  const box = setup(t)
+  const values = Array.from({ length: 6 }, (_, i) => i + 1)
+  const runs = values.map(i => start(box, LIMITS, JSON.stringify([sample('five_hour', i), sample(`model:M${i}`, i)])))
+  for (const { status, stderr } of await Promise.all(runs)) assert.equal(status, 0, stderr)
+  const { limits } = box.read()
+  assert.deepEqual(limits.filter(l => l.name === 'five_hour').map(l => l.percentage).sort(), values)
+  assert.deepEqual(limits.filter(l => l.name !== 'five_hour').map(l => l.name).sort(), values.map(i => `model:M${i}`))
+})
+
+test('the same limit seen by several programs at once is saved once', async t => {
+  const box = setup(t)
+  const input = JSON.stringify([sample('five_hour', 42, inMs(HOUR))])
+  for (const { status, stderr } of await Promise.all(Array.from({ length: 6 }, () => start(box, LIMITS, input)))) assert.equal(status, 0, stderr)
+  assert.equal(box.read().limits.length, 1)
+})
+
+test('two samples never share a time, and one from a wrong clock shifts nothing', t => {
+  const box = setup(t)
+  saveLimits(box, [])
+  const near = Date.now() + 30_000 // as if saved a moment ago
+  addSample(box, 'near', near, 1)
+  addSample(box, 'five_hour', Date.now() + YEAR, 99)
+  const started = Date.now()
+  saveLimits(box, [sample('near', 2), sample('five_hour', 10)])
+  saveLimits(box, [sample('five_hour', 20)])
+  saveLimits(box, [sample('five_hour', 20)])
+  const { limits } = box.read()
+  assert.deepEqual(limits.filter(l => l.name === 'near').map(l => l.time), [near, near + 1])
+  const five = limits.filter(l => l.name === 'five_hour')
+  assert.deepEqual(five.map(l => l.percentage), [10, 20, 99])
+  assert.ok(started <= five[0].time && five[0].time < five[1].time && five[1].time <= Date.now())
+})
+
+test('a limit named twice in one batch is saved with its first value', t => {
+  const box = setup(t)
+  saveLimits(box, [sample('model:Fable', 'none'), sample('model:Fable', 10), sample('model:Fable', 20)])
+  assert.deepEqual(savedLimits(box), [['model:Fable', 10, null]])
+})
+
+test('limits are not saved in a relative config folder', t => {
+  const box = setup(t)
+  mkdirSync(join(box.root, 'relative'))
+  saveLimits(box, [sample('five_hour', 1)], 1, { CLAUDE_CONFIG_DIR: 'relative' })
+  assert.deepEqual(readdirSync(join(box.root, 'relative')), [])
+  assert.deepEqual(readdirSync(box.home), [])
+  mkdirSync(join(box.home, '.claude'))
+  saveLimits(box, [sample('five_hour', 1)], 0, { CLAUDE_CONFIG_DIR: '' }) // empty means the default folder
+  assert.ok(existsSync(join(box.home, '.claude/consumption-history/history.db')))
+})
+
+test('hostile limits are left out, without a word, and cost no good one', t => {
+  const box = setup(t)
+  const M = 'SECRETMARK'
+  for (const input of ['', `{"${M}`, M, `"${M}"`, `{"name":"${M}","percentUsed":1}`, '{"filter":1}', 'null', '7']) saveLimits(box, input, 1)
+  assert.ok(!existsSync(box.dir))
+
+  const SQL = `x'); DROP TABLE limit_samples; --`
+  const hostile = [
+    null, 7, M, [], {}, [sample('nested', 1)], sample(undefined, 1), sample(7, 1), sample({ toString: M }, 1), sample('', 1),
+    sample('x'.repeat(201), 1), sample(`${M}\n`, 1), sample(`\u001b[31m${M}`, 1), sample(`<b>${M}`, 1), sample(`${M}>`, 1),
+    sample(M, '5'), sample(M, null), sample(M, -1), sample(M, 1000.1), sample(M, {}), sample(M, [5]), sample(M, true),
+  ]
+  const good = [sample(SQL, 1), sample('x'.repeat(200), 0), sample('__proto__', 1000), sample('five_hour', 42)]
+  const batch = [...hostile.flatMap((bad, i) => [bad, sample(`good-${i}`, i)]), ...good]
+  saveLimits(box, JSON.stringify(batch).replace(/^\[/, `[{"name":"${M}","percentUsed":1e999},{"name":"${M}","percentUsed":-1e999},`))
+  const saved = savedLimits(box).map(([name, percentage]) => [name, percentage])
+  assert.deepEqual(saved.sort(), [...hostile.map((_, i) => [`good-${i}`, i]), ...good.map(s => [s.name, s.percentUsed])].sort())
+  assert.ok(!readFileSync(box.db).includes(M))
+})
+
+test('limits are not saved in a history of another format, or without SQLite', t => {
+  const box = setup(t)
+  assert.equal(box.run(['--no-experimental-sqlite', LIMITS]).status, 1)
+  assert.equal(box.run(['--no-experimental-sqlite', LIMITS]).stderr, '')
+  assert.ok(!existsSync(box.dir))
+  saveLimits(box, [sample('five_hour', 1)])
+  box.sql(db => db.exec('PRAGMA user_version = 2'))
+  const before = readFileSync(box.db)
+  saveLimits(box, [sample('five_hour', 2)], 1)
+  assert.ok(readFileSync(box.db).equals(before))
+})
+
+test('a scan and limits saved at the same time lose nothing', async t => {
+  const box = setup(t)
+  copiedSession(box)
+  for (let i = 0; i < 40; i++) box.write(`p/more-${i}.jsonl`, [reply(`x-${i}`, i, usage(1, 1))])
+  const values = [1, 2, 3, 4]
+  const runs = [start(box), ...values.map(i => start(box, LIMITS, JSON.stringify([sample('five_hour', i)])))]
+  for (const { status, stderr } of await Promise.all(runs)) assert.equal(status, 0, stderr)
+  assert.equal(totals(box.read()).replies, COPIED_TOTALS.replies + 40)
+  assert.deepEqual(savedLimits(box).map(l => l[1]).sort(), values)
 })

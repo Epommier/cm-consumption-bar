@@ -24,6 +24,8 @@ const FINALS_KEPT = 8
 const SAME_WINDOW_MS = 10 * 60_000 // two readings of one window's reset differ by less than this
 const USAGE_URL = 'https://api.anthropic.com/api/oauth/usage' // per-model limits (e.g. Fable), not in rateLimits
 const LIMITS_EVERY_MS = 60_000
+const SCAN_TIMEOUT_MS = 10 * 60_000 // the engine's maximum; a scan cut short continues at the next start
+const SAMPLES_TIMEOUT_MS = 2 * 60_000 // limits.mjs can wait 30 s for the file's lock more than once
 
 // Held by the host, so the card survives a hot reload of this file.
 const snapshot = atom({ plugin: 'consumption-bar', key: 'snapshot' } as const, { model: '', rateLimits: [], linesAdded: 0, linesRemoved: 0, pace: { finals: {}, windows: {} } } as Snapshot)
@@ -32,6 +34,7 @@ const tick = atom({ plugin: 'consumption-bar', key: 'tick' } as const, 0)
 let timer: Timer | undefined // one countdown timer, even if session.start fires again
 let storeKey: string | undefined // `s:<startedAt>`, stable across a resume
 let lastLimitsAt = -Infinity // last per-model limits request, made or attempted
+let lastWindows: string | undefined // last windows handed to limits.mjs, forgotten if it fails
 
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
@@ -44,6 +47,7 @@ export const register: Register = on => {
     if (usage) await take($, usage.rateLimits, usage.cost?.usd).catch(() => {})
     await refreshModel($).catch(() => {})
     void refreshModelLimits($) // never awaited: a slow network must not hold the hook
+    void runHistory($, 'scan.mjs', SCAN_TIMEOUT_MS)
     if (usage) {
       storeKey = `s:${usage.startedAt}`
       await restore($, storeKey).catch(() => {})
@@ -57,6 +61,7 @@ export const register: Register = on => {
     await take($, e.rateLimits, e.cost?.usd).catch(() => {})
     await learn($).catch(() => {})
     if (e.changed.includes('rateLimits')) void refreshModelLimits($)
+    void sendWindows($, e.rateLimits).catch(() => {})
     return r
   })
 
@@ -247,11 +252,37 @@ async function refreshModelLimits($: EngineInterface) {
     const r = await $.http.fetch(USAGE_URL, { auth: auth.handle, headers: { accept: 'application/json' } })
     const limits = JSON.parse(r.text)?.limits
     if (!Array.isArray(limits)) return
-    const modelLimits = limits
+    const scoped = limits
       .filter((l: any) => typeof l?.scope?.model?.display_name === 'string' && l.scope.model.display_name.trim() !== '' && Number.isFinite(l?.percent))
-      .map((l: any) => ({ name: l.scope.model.display_name.trim() as string, percentUsed: Math.min(100, Math.max(0, l.percent as number)) }))
+      .map((l: any) => ({ name: l.scope.model.display_name.trim() as string, percent: l.percent as number, resetsAt: l.resets_at }))
+    const modelLimits = scoped.map(l => ({ name: l.name, percentUsed: Math.min(100, Math.max(0, l.percent)) }))
     await update($, snapshot, s => ({ ...s, modelLimits }))
+    const samples = scoped.map(l => ({ name: `model:${l.name}`, percentUsed: l.percent, resetsAt: l.resetsAt }))
+    if (samples.length > 0) void runHistory($, 'limits.mjs', SAMPLES_TIMEOUT_MS, JSON.stringify(samples))
   } catch {}
+}
+
+// `changed` is not consulted: it leaves out a reset time moving on its own.
+async function sendWindows($: EngineInterface, rateLimits: readonly Window[]) {
+  const samples = rateLimits
+    .filter(w => ORDER.includes(w.kind)) // a gateway's spend_limit is not a plan limit
+    .map(w => ({ name: w.kind, percentUsed: w.percentUsed, resetsAt: w.resetsAt }))
+  const windows = JSON.stringify(samples)
+  if (samples.length === 0 || windows === lastWindows) return
+  lastWindows = windows
+  if (!(await runHistory($, 'limits.mjs', SAMPLES_TIMEOUT_MS, windows))) lastWindows = undefined
+}
+
+// Runs a program of the usage history; false when it failed, whatever the reason. Never awaited by a hook.
+// The working directory and the empty NODE_OPTIONS keep the user's project from changing what runs.
+async function runHistory($: EngineInterface, program: string, timeoutMs: number, stdin?: string) {
+  try {
+    const root = $.plugin.root
+    const r = await $.process.run(['node', `${root}/history/${program}`], { cwd: root, env: { NODE_OPTIONS: '' }, timeoutMs, stdin })
+    return r.exitCode === 0
+  } catch {
+    return false
+  }
 }
 
 export function bar(pct: number, width: number) {

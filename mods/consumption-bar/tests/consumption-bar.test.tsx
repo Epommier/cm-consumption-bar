@@ -27,6 +27,7 @@ function engine(on: any, first: { rateLimits: Limit[]; cost?: { usd: number } },
   on('store.set', (_$: any, e: any) => ((store[e.key] = JSON.parse(JSON.stringify(e.value))), { value: undefined }))
   on('store.delete', (_$: any, e: any) => (delete store[e.key], { value: undefined }))
   on('store.keys', () => ({ value: Object.keys(store) }))
+  on('process.run', () => ({ value: { exitCode: 0, stdout: '', stderr: '' } })) // no test starts a real program
   return { clock, store }
 }
 
@@ -604,4 +605,126 @@ describe('consumption-bar', () => {
     expect(await texts(ui)).toContain('🎚️ 46%')
     await ui.unmount()
   })
+
+  // The history programs, run in the background. `answer` stands for the program.
+  const exits = (exitCode: number) => ({ value: { exitCode, stdout: '', stderr: '' } })
+  function programs(answer: () => unknown = () => exits(0)) {
+    const calls: any[] = []
+    const samples = () => calls.filter(c => c.argv[1].endsWith('/limits.mjs')).map(c => JSON.parse(c.init.stdin))
+    return { calls, samples, stubs: { 'process.run': (_$: any, e: any) => (calls.push(e), answer()) } }
+  }
+  const never = () => new Promise(() => {})
+  const measure = ($: any, rateLimits: Limit[], changed = ['rateLimits']) => $.session.measure({ context: { window: 200_000 }, rateLimits, cost: { usd: 1 }, changed } as any)
+  function usageEndpoint(on: any, fetch: () => unknown) {
+    on('session.authorize', () => ({ value: { handle: 'SECRET-HANDLE', kind: 'bearer' } }))
+    on('http.fetch', fetch)
+    on('session.measure', (_$: any, e: any) => ({ changed: e.changed }))
+  }
+  const RESET = at(3 * DAY)
+  const scoped = (display_name: string, percent: number, resets_at: string | null) => ({ ...FABLE, percent, resets_at, scope: { model: { id: null, display_name } } })
+
+  test('history: a session start runs the scan once, and does not wait for it', async ($, on) => {
+    const { calls, stubs } = programs(never)
+    engine(on, { rateLimits: WINDOWS, cost: { usd: 1 } }, {}, {}, stubs)
+    await start($)
+    await settle()
+    expect(calls.length).toBe(1) // the windows read at the start are not sent
+    const root = calls[0].init.cwd
+    expect(root.endsWith('/consumption-bar')).toBe(true)
+    expect(calls[0]).toEqual({ argv: ['node', `${root}/history/scan.mjs`], init: { cwd: root, env: { NODE_OPTIONS: '' }, timeoutMs: 600_000 } })
+    const ui = await $.ui.mount(band() as any)
+    expect(await texts(ui)).toContain('  42% ')
+    await ui.unmount()
+  })
+
+  test('history: windows are sent when a value or a reset time moved', async ($, on) => {
+    const { calls, samples, stubs } = programs()
+    engine(on, { rateLimits: [] }, {}, {}, stubs)
+    on('session.measure', (_$: any, e: any) => ({ changed: e.changed }))
+    const windows = (reset: string) => [{ kind: 'five_hour', percentUsed: 42, resetsAt: reset }, { kind: 'seven_day', percentUsed: 18.5 }, { kind: 'spend_limit', percentUsed: 7, resetsAt: reset }]
+    const sent = (reset: string) => [{ name: 'five_hour', percentUsed: 42, resetsAt: reset }, { name: 'seven_day', percentUsed: 18.5 }]
+    await start($)
+    await measure($, [{ kind: 'spend_limit', percentUsed: 7 }])
+    await settle()
+    expect(samples()).toEqual([])
+    await measure($, windows(at(HOUR)))
+    await settle()
+    expect(samples()).toEqual([sent(at(HOUR))])
+    const run = calls.at(-1)
+    const root = calls[0].init.cwd
+    expect(run).toEqual({ argv: ['node', `${root}/history/limits.mjs`], init: { cwd: root, env: { NODE_OPTIONS: '' }, timeoutMs: 120_000, stdin: run.init.stdin } })
+    for (const changed of [['cost'], ['rateLimits']]) { // the reset time moved alone, then nothing did
+      await measure($, windows(at(6 * HOUR)), changed)
+      await settle()
+      expect(samples()).toEqual([sent(at(HOUR)), sent(at(6 * HOUR))])
+    }
+  })
+
+  test('history: windows are sent again after a failed program', async ($, on) => {
+    let answer: () => unknown = () => exits(1)
+    const { samples, stubs } = programs(() => answer())
+    engine(on, { rateLimits: [] }, {}, {}, stubs)
+    on('session.measure', (_$: any, e: any) => ({ changed: e.changed }))
+    await start($)
+    for (const next of [() => exits(1), () => Promise.reject(new Error('timeout')), () => exits(0), () => exits(0)]) {
+      answer = next
+      await measure($, WINDOWS)
+      await settle()
+    }
+    expect(samples().length).toBe(3) // two failures, one success, then nothing new
+  })
+
+  test('history: per-model limits are sent as received, with their reset time', async ($, on) => {
+    const { calls, samples, stubs } = programs()
+    const { clock } = engine(on, { rateLimits: [] }, {}, {}, stubs)
+    let answer: () => unknown = () => reply(JSON.stringify({ limits: [SEVEN, scoped(' Fable ', 150, RESET), scoped('Opus', 3.5, null)] }))
+    let fetched = 0
+    usageEndpoint(on, () => (fetched++, answer()))
+    await start($)
+    await settle()
+    const models = [{ name: 'model:Fable', percentUsed: 150, resetsAt: RESET }, { name: 'model:Opus', percentUsed: 3.5, resetsAt: null }]
+    expect(samples()).toEqual([models])
+    await measure($, []) // within the minute: no request, so nothing to send
+    await settle()
+    expect(fetched).toBe(1)
+    const ui = await $.ui.mount(band() as any)
+    expect(await texts(ui)).toContain('🎚️ 100%') // the card's own value stays capped
+    await ui.unmount()
+    for (const failed of [() => Promise.reject(new Error('down')), () => reply('not json'), () => reply(JSON.stringify({ limits: [SEVEN] }))]) {
+      answer = failed
+      await clock.advance(61_000)
+      await measure($, [])
+      await settle()
+    }
+    expect(fetched).toBe(4)
+    expect(samples()).toEqual([models])
+    expect(JSON.stringify(calls)).not.toContain('SECRET-HANDLE')
+  })
+
+  const outcomes: [string, () => unknown][] = [
+    ['works', () => exits(0)],
+    ['throws', () => { throw new Error('no node') }],
+    ['rejects', () => Promise.reject(new Error('no node'))],
+    ['exits 1', () => exits(1)],
+    ['never ends', never],
+  ]
+  for (const [what, answer] of outcomes) {
+    test(`history: the card is the same when the program ${what}`, async ($, on) => {
+      const { calls, stubs } = programs(answer)
+      engine(on, { rateLimits: [], cost: { usd: 1 } }, {}, {}, stubs)
+      usageEndpoint(on, () => withPercent(46))
+      await start($)
+      await measure($, WINDOWS)
+      await settle()
+      expect(calls.length).toBe(3) // the scan, the model limits and the windows
+      const ui = await $.ui.mount(band() as any)
+      expect((await texts(ui)).filter(x => x !== '')).toEqual([
+        '◆ ', 'consumption', '🧠 ', 'Fable 5.1', ' · ', '🎚️ 46%', ' · ', '💰 ', '$1.00', '─'.repeat(66),
+        '5h ', '█'.repeat(5), '░'.repeat(7), '  ', '  42% ', ' resets in 2h10m  ', ' ', ' 📈 ', '█'.repeat(9), '░'.repeat(3), '  ', '  71% ',
+        '7d ', '█'.repeat(2), '░'.repeat(10), '  ', '  18% ', ' resets in 3d04h  ', ' ', ' 📈 ', '█'.repeat(4), '░'.repeat(8), '  ', '  35% ',
+        'engine band',
+      ])
+      await ui.unmount()
+    })
+  }
 })
