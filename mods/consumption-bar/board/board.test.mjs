@@ -14,7 +14,7 @@ import { boardPage } from './page.mjs'
 import { costOf, PRICES } from './prices.mjs'
 import {
   agentPart, agentTypes, barsOf, changeText, compactionsIn, contextsOf, costText, countText, dayStart, daysOf, denialsOf, factsOf, heatmapOf, hitRateOf,
-  isWeekly, labelSums, limitIn, limitRange, limitsOf, modelsOf, ownCostOf, peakOf, percentText, periodOf, pointsText, projectTotals, serverSums, shortTimeText, ticksOf,
+  isWeekly, labelSums, limitIn, limitRange, limitsOf, modelsOf, ownCostOf, peakOf, percentText, periodOf, pointsText, projectTotals, serverSums, sessionPart, shortTimeText, ticksOf,
   timeText, toolSums, totalsOf,
 } from './stats.mjs'
 
@@ -576,6 +576,51 @@ for (const zone of ['UTC', 'America/New_York', 'Asia/Kolkata']) {
     }
     const { launches, agentTime } = totalsOf(agentPart(data, true), 1, periodOf(data, null))
     assert.deepEqual([launches, agentTime / HOUR], [2, 42])
+  })
+
+  inZone('the sessions of a project add up to it, each with its own rows only', on => {
+    const [recent, old] = [on(11, 3, 9), on(10, 1, 9)]
+    // Each session has its own amounts, n. The last one has nothing in the last 7 days.
+    const data = boardData([1, 2, 4, 8].map((n, i) => {
+      const times = i < 3 ? [old, recent] : [old]
+      const rows = (input, name) => ({
+        spans: times.map(at => [at, at + n * MINUTE]),
+        usage: times.flatMap(at => [[at, { input, cacheRead: n }], [at, { model: 'claude-nova-1', output: n }]]),
+        compactions: times.map(at => [at]), tools: times.map(at => [at, name, { calls: n }]),
+        labels: times.map(at => [at, 'skill', name, { input }]),
+      })
+      const agent = (type, at) => ({ ...rows(1000 * n, 'Read'), id: `a${i}${type}${at}`, type, spans: [[at, at + n * MINUTE]] })
+      const agents = i === 2 ? [] : times.flatMap(at => [agent('scout', at), ...(i ? [agent('maker', at)] : [])])
+      return { id: `s${i}`, project: `/w/${i < 2 ? 'one' : 'two'}`, ...rows(1e5 * n, 'Bash'), agents }
+    }), on(11, 4, 12))
+    const keys = ['agentTime', 'tokens', 'cacheRead', 'cost', 'priced', 'unpriced', 'calls', 'launches', 'compactions']
+    const parts = data.sessions.map((_, session) => sessionPart(data, session))
+    for (const days of [7, null]) {
+      const range = periodOf(data, days)
+      for (const project of [0, 1]) {
+        const all = totalsOf(data, project, range)
+        const sums = parts.filter((_, i) => data.sessions[i].project === project).map(part => totalsOf(part, null, range))
+        for (const key of keys) {
+          if (project === 0 || !days) assert.ok(all[key], key)
+          near(sums.reduce((sum, part) => sum + part[key], 0), all[key])
+        }
+      }
+      parts.forEach((part, i) => {
+        const { project } = data.sessions[i]
+        const expected = totalsOf(data, project, range).sessions.get(i)
+        assert.equal(expected === undefined, days === 7 && i === 3)
+        for (const own of [null, project]) for (const key of keys) near(totalsOf(part, own, range)[key], expected?.[key] ?? 0)
+      })
+    }
+    const week = periodOf(data, 7)
+    const types = parts.map(part => agentTypes(part, null, week).map(sum => [sum.name, sum.launches, sum.tokens]).sort())
+    // The agent launched before the week also has tokens in it.
+    assert.deepEqual(types, [[['scout', 1, 2 * 1001]], [['maker', 1, 2 * 2002], ['scout', 1, 2 * 2002]], [], []])
+    const named = sums => sums.map(sum => [sum.name, sum.calls || sum.tokens]).sort()
+    assert.deepEqual(parts.map(part => named(toolSums(part, null, week))), [[['Bash', 1], ['Read', 2]], [['Bash', 2], ['Read', 8]], [['Bash', 4]], []])
+    assert.deepEqual(parts.map(part => named(labelSums(part, null, week, 'skill'))), [
+      [['Bash', 1e5], ['Read', 2000]], [['Bash', 2e5], ['Read', 8000]], [['Bash', 4e5]], [],
+    ])
   })
 
   inZone('a launch counts in the period of its start, with its whole duration', on => {

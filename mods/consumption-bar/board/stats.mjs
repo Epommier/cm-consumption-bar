@@ -228,6 +228,17 @@ export function agentPart(data, isSubagent) {
   return { ...data, usage: data.usage.filter(isWanted), activity: data.activity.filter(isWanted) }
 }
 
+// The same data with the rows of one session only. Rows point to sessions and subagents by position, so both lists stay
+// whole, and the subagents of other sessions lose their start, so that their launches are not counted.
+export function sessionPart(data, session) {
+  const isWanted = row => row.session === session
+  return {
+    ...data, usage: data.usage.filter(isWanted), activity: data.activity.filter(isWanted), tools: data.tools.filter(isWanted),
+    labels: data.labels.filter(isWanted), compactions: data.compactions.filter(isWanted),
+    subagents: data.subagents.map(agent => (isWanted(agent) ? agent : { ...agent, start: null })),
+  }
+}
+
 // Launches and their whole duration belong to the period of the start, the rest to the moment it happened.
 // The name is null for a subagent without a type.
 export function agentTypes(data, project, range) {
