@@ -116,9 +116,10 @@ test('the price table is the published one', () => {
     opus-5-6 opus-5-5: 4 20 0.20 fast 2
     opus-5: 5 25 0.50 fast 2
     opus-4-8 opus-4-7 opus-4-6 opus-4-5: 5 25 0.50
+    opus-4-1 opus-4: 15 75 1.50
     sonnet-5-6 sonnet-5-5: 2 10 0.10
     sonnet-5: 2 10 0.20
-    sonnet-4-6 sonnet-4-5: 3 15 0.30
+    sonnet-4-6 sonnet-4-5 sonnet-4: 3 15 0.30
     haiku-5-5: 0.10 0.50 0.01 longPrompt 5
     haiku-4-5: 1 5 0.10`
   const expected = table.trim().split('\n').flatMap(line => {
@@ -129,8 +130,21 @@ test('the price table is the published one', () => {
   assert.deepEqual(PRICES, Object.fromEntries(expected))
 })
 
+test('a model has the same price under its Amazon Bedrock and Google Cloud names', () => {
+  const names = {
+    'claude-opus-4-6': ['us.anthropic.claude-opus-4-6-v1', 'us-gov.anthropic.claude-opus-4-6-v1', 'claude-opus-4-6[1m]', 'global.anthropic.claude-opus-4-6-v1[1m]'],
+    'claude-sonnet-4-5': ['eu.anthropic.claude-sonnet-4-5-20250929-v1:0', 'claude-sonnet-4-5@20250929'],
+    'claude-haiku-5-5': ['anthropic.claude-haiku-5-5'],
+    'claude-opus-4': ['claude-opus-4-20250514', 'claude-opus-4@20250514'],
+    'claude-opus-5-6': ['arn:aws:bedrock:us-west-2:123456789012:inference-profile/global.anthropic.claude-opus-5-6'],
+  }
+  for (const [id, others] of Object.entries(names)) {
+    for (const model of others) assert.equal(costOf(row({ model, input: 1e6 }), PRICES), PRICES[id].input, model)
+  }
+})
+
 test('a cost that can\'t be known is null, never 0', () => {
-  for (const model of ['claude-nova-1', 'constructor', '__proto__', 'toString', 'claude-opus-5-5-2025', 'x-claude-opus-5-5', '', null]) {
+  for (const model of ['claude-nova-1', 'constructor', '__proto__', 'toString', 'claude-opus-5-5-2025', 'x-claude-opus-5-5', 'us.other.claude-opus-5-5', 'claude-opus-5-5-v1x', 'arn:aws:bedrock:us-west-2:123456789012:application-inference-profile/abc', '', null]) {
     assert.equal(costOf(row({ model, input: 5 }), PRICES), null, model)
   }
   assert.equal(costOf(row({ model: 'claude-opus-4-8', speed: 'fast', input: 5 }), PRICES), null)

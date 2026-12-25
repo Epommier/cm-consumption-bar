@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <b><a href="#install">Install</a></b> · <b><a href="#what-you-see">What you see</a></b> · <b><a href="#behaviour">Behaviour</a></b> · <b><a href="#develop">Develop</a></b> · <b><a href="CHANGELOG.md">Changelog</a></b>
+  <b><a href="#install">Install</a></b> · <b><a href="#what-you-see">What you see</a></b> · <b><a href="#the-board">The board</a></b> · <b><a href="#behaviour">Behaviour</a></b> · <b><a href="#develop">Develop</a></b> · <b><a href="CHANGELOG.md">Changelog</a></b>
 </p>
 
 <p align="center"><img src="docs/consumption-bar.png" alt="The consumption card: model, effort, cost, lines changed, and one bar per rate-limit window with a reset countdown and a forecast" width="900"></p>
@@ -23,6 +23,8 @@ A [Claude Code](https://claude.com/claude-code) mod. One card, always above the 
 - one bar per rate-limit window (5h, 7d, any other your plan reports), with a countdown to the reset;
 - a forecast of where each window will land by its reset, learned from your own pace.
 
+And one command, `/consumption-board`, that opens a page with your usage over all sessions.
+
 ```sh
 claude plugin marketplace add https://github.com/epommier/cm-consumption-bar
 claude plugin install consumption-bar@cm-consumption-bar
@@ -32,7 +34,9 @@ It draws no context window. Pair it with [context-bar](https://github.com/hamzaf
 
 ## Install
 
-Needs Claude Code 2.1.287 or newer.
+Needs Claude Code 2.1.287 or newer, on Windows, macOS, Linux or WSL.
+
+The [board and its history](#the-board) also need [Node](https://nodejs.org) 22.13 or newer on the `PATH`. Without it the card works, and no history is saved.
 
 ```sh
 claude plugin marketplace add https://github.com/epommier/cm-consumption-bar
@@ -66,6 +70,19 @@ claude --plugin-dir mods/consumption-bar
 |---|---|---|---|---|---|
 | Colour | gray | blue | yellow | orange | red |
 
+## The board
+
+`/consumption-board` updates the usage history, builds a page from it and opens the page in your browser: threads, agent time, tokens, estimated cost, tools, subagents and plan limits, by period, project or thread. If no browser can be opened, it prints the path of the page.
+
+**What is saved, and where.** At each session start the plugin reads the Claude Code transcripts on this computer in the background. It also saves a sample when a plan limit moves. Everything stays in the `consumption-history` folder of your Claude config folder (`~/.claude`, or `CLAUDE_CONFIG_DIR`):
+
+- `history.db`: for each session, its ID, title, project path, transcript path, Claude Code version and cost; for each reply and tool call, its time, model, tokens, duration and outcome; the names of the tools, skills, plugins, MCP servers and subagents used, and the short description each subagent was given; and the plan limit samples. Never the text of a prompt or a reply, and no other tool input or output.
+- `board.html`: the last page built. It loads and sends nothing, but it shows titles, descriptions and project names: look at it before you share it.
+
+The history is never pruned, so it outlives the transcripts Claude Code deletes. Uninstalling the plugin leaves it there: delete the folder to remove it. Windows and WSL have separate config folders, so each has its own history.
+
+**Cost is an estimate** at Anthropic's list prices, not your bill. Models on Amazon Bedrock and Google Cloud count at the same list prices, without regional premiums. A model without a known price shows as `unknown`.
+
 ## Behaviour
 
 - **Forecast.** Blends your usual pace, the median peak of your last 8 finished windows, with the current window's own rate, which takes over as the window runs. Until a window has finished, the pace defaults to 50% at reset. Right after a reset, when nothing can be projected yet, the column shows an empty gray bar with `--%` so the rows keep lining up. The forecast disappears when the row is too narrow to draw it.
@@ -80,6 +97,7 @@ claude --plugin-dir mods/consumption-bar
 ```sh
 claude plugin validate mods/consumption-bar
 claude plugin test mods/consumption-bar
+node --test mods/consumption-bar/board/board.test.mjs mods/consumption-bar/history/history.test.mjs
 ```
 
 Inside a running Claude session the tests may refuse to run. Use a scratch config:
@@ -88,7 +106,7 @@ Inside a running Claude session the tests may refuse to run. Use a scratch confi
 CLAUDE_CONFIG_DIR=$(mktemp -d) claude plugin test mods/consumption-bar
 ```
 
-CI runs validate and test on every push. See [CHANGELOG.md](CHANGELOG.md) for the version history.
+CI runs all of them on every push, the Node tests on Linux, Windows and macOS. See [CHANGELOG.md](CHANGELOG.md) for the version history.
 
 ## License
 

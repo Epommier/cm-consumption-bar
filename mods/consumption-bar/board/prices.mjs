@@ -1,4 +1,4 @@
-// List prices in USD per million tokens, from Anthropic's pricing page on 2026-12-23.
+// List prices in USD per million tokens, from Anthropic's pricing page on 2026-12-25.
 const price = (input, output, cacheRead, multipliers) => ({ input, output, cacheRead, ...multipliers })
 const WEB_SEARCH = 0.01 // each
 
@@ -16,18 +16,27 @@ export const PRICES = {
   'claude-opus-4-7': price(5, 25, 0.5),
   'claude-opus-4-6': price(5, 25, 0.5),
   'claude-opus-4-5': price(5, 25, 0.5),
+  'claude-opus-4-1': price(15, 75, 1.5),
+  'claude-opus-4': price(15, 75, 1.5),
   'claude-sonnet-5-6': price(2, 10, 0.1),
   'claude-sonnet-5-5': price(2, 10, 0.1),
   'claude-sonnet-5': price(2, 10, 0.2),
   'claude-sonnet-4-6': price(3, 15, 0.3),
   'claude-sonnet-4-5': price(3, 15, 0.3),
+  'claude-sonnet-4': price(3, 15, 0.3),
   'claude-haiku-5-5': price(0.1, 0.5, 0.01, { longPrompt: 5 }),
   'claude-haiku-4-5': price(1, 5, 0.1),
 }
 
+// The same model has other names elsewhere: `us.anthropic.claude-opus-4-6-v1` or a profile ARN on Amazon Bedrock,
+// `claude-sonnet-4-5@20250929` on Google Cloud, and `[1m]` at the end for the long context window.
+const priceId = model => String(model)
+  .replace(/^(?:arn:aws[^/]*\/)?(?:[a-z]+(?:-[a-z]+)*\.)?anthropic\.(?=claude-)/, '')
+  .replace(/(?:[-@]\d{8})?(?:-v\d+(?::\d+)?)?(?:\[1m\])?$/, '')
+
 // The cost in USD of one usage row of the saved history, or null when it can't be known.
 export function costOf(row, prices) {
-  const id = String(row.model).replace(/-\d{8}$/, '')
+  const id = priceId(row.model)
   if (!Object.hasOwn(prices, id)) return null
   const { input, output, cacheRead, fast, longPrompt = 1 } = prices[id]
   const speed = !row.speed || row.speed === 'standard' ? 1 : row.speed === 'fast' ? fast : undefined
