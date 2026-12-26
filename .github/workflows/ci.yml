@@ -25,4 +25,20 @@ jobs:
       - run: claude plugin validate .
       - run: claude plugin validate mods/consumption-bar
       - run: CLAUDE_CONFIG_DIR=$(mktemp -d) claude plugin test mods/consumption-bar
+
+  # The board and the usage history run on the user's own Node, on any system.
+  node:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        node: [22.13.0, lts/*]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+
       - run: node --test mods/consumption-bar/board/board.test.mjs mods/consumption-bar/history/history.test.mjs

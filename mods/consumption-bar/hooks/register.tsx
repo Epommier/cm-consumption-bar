@@ -324,11 +324,12 @@ export function countdown(resetsAt: string, nowMs: number) {
 export function prettyModel(id: string): string {
   const m = id.match(/^claude-(.+?)(?:-\d{8})?$/)
   if (!m) return id
-  const tokens = m[1].split('-')
+  const tokens = m[1]!.split('-')
   const family = tokens.filter(t => /^[a-z]+$/i.test(t))
   const nums = tokens.filter(t => /^\d+$/.test(t))
   if (family.length !== 1 || family.length + nums.length !== tokens.length) return id
-  return `${family[0][0].toUpperCase()}${family[0].slice(1).toLowerCase()} ${nums.join('.')}`
+  const name = family[0]!
+  return `${name.charAt(0).toUpperCase()}${name.slice(1).toLowerCase()} ${nums.join('.')}`
 }
 
 // Percent used at the window's reset, or undefined when the window is unknown or not running.
@@ -347,7 +348,7 @@ export function median(xs: number[]): number | undefined {
   if (xs.length === 0) return undefined
   const s = [...xs].sort((a, b) => a - b)
   const mid = Math.floor(s.length / 2)
-  return s.length % 2 ? s[mid] : (s[mid - 1] + s[mid]) / 2
+  return s.length % 2 ? s[mid] : (s[mid - 1]! + s[mid]!) / 2
 }
 
 export function typicalFor(pace: Pace | undefined, kind: string): number {

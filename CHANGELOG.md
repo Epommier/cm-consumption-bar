@@ -2,6 +2,13 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## 1.2.0 - 2026-12-25
+
+### Added
+- `/consumption-board` opens a page in the browser with your threads, agent time, estimated cost and tokens over all sessions. It is one local file that sends and loads nothing.
+- A usage history on this computer, `consumption-history/history.db` in the Claude config folder, updated at each session start and when a plan limit moves. It is never pruned, so usage stays known after Claude Code deletes old transcripts. It holds titles, paths, names and subagent descriptions, but never the text of a prompt or a reply; the README lists what is saved.
+- Both need Node 22.13 or newer on the `PATH`. Without it the card works as before.
+
 ## 1.1.2 - 2026-11-16
 
 ### Fixed

@@ -115,7 +115,7 @@ describe('consumption-bar', () => {
     expect(first).toEqual({ finals: {}, windows: { five_hour: { resetsAt: Date.parse(r), peak: 42 } } })
     expect(trackPace(undefined, [{ kind: 'five_hour', percentUsed: 42, resetsAt: r }], NOW)).toEqual(first) // 0.1.3 snapshot without pace
     const same = trackPace(first, [{ kind: 'five_hour', percentUsed: 30, resetsAt: at(2 * HOUR + 5 * MIN) }], NOW)
-    expect(same.windows.five_hour.peak).toBe(42)
+    expect(same.windows.five_hour!.peak).toBe(42)
     const full = { finals: { five_hour: [1, 2, 3, 4, 5, 6, 7, 8] }, windows: first.windows }
     const next = trackPace(full, [{ kind: 'five_hour', percentUsed: 3, resetsAt: at(7 * HOUR) }], NOW)
     expect(next.finals.five_hour).toEqual([2, 3, 4, 5, 6, 7, 8, 42])
@@ -203,7 +203,7 @@ describe('consumption-bar', () => {
   })
 
   test('forecast: placeholder column when the window has no forecast', async ($, on) => {
-    engine(on, { rateLimits: [{ kind: 'five_hour', percentUsed: 22, resetsAt: at(-MIN) }, WINDOWS[0]], cost: { usd: 0 } })
+    engine(on, { rateLimits: [{ kind: 'five_hour', percentUsed: 22, resetsAt: at(-MIN) }, WINDOWS[0]!], cost: { usd: 0 } })
     await start($)
     const ui = await $.ui.mount(band() as any)
     const t = await texts(ui)
@@ -220,7 +220,7 @@ describe('consumption-bar', () => {
   })
 
   test('rows with one- and two-digit percents share the same columns', async ($, on) => {
-    engine(on, { rateLimits: [{ kind: 'five_hour', percentUsed: 5, resetsAt: at(-MIN) }, WINDOWS[0]], cost: { usd: 0 } })
+    engine(on, { rateLimits: [{ kind: 'five_hour', percentUsed: 5, resetsAt: at(-MIN) }, WINDOWS[0]!], cost: { usd: 0 } })
     await start($)
     const ui = await $.ui.mount(band(70) as any)
     const t = await texts(ui)
@@ -432,7 +432,7 @@ describe('consumption-bar', () => {
 
   test('forecast: capped at 100%, red from 90%', async ($, on) => {
     // 5h at 80% one hour in: 244% unclamped, so full, 100%, red. 7d at 18%: 35%, blue.
-    engine(on, { rateLimits: [{ kind: 'five_hour', percentUsed: 80, resetsAt: at(4 * HOUR) }, WINDOWS[0]] })
+    engine(on, { rateLimits: [{ kind: 'five_hour', percentUsed: 80, resetsAt: at(4 * HOUR) }, WINDOWS[0]!] })
     await start($)
     const ui = await $.ui.mount(band() as any)
     const all: any[] = (await ui.findAll({ type: 'Text' })) ?? []
